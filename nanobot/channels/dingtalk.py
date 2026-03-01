@@ -33,6 +33,11 @@ except ImportError:
     ChatbotMessage = None  # type: ignore[assignment,misc]
 
 
+# DingTalk conversation types
+CONVERSATION_TYPE_PRIVATE = "1"  # 私聊
+CONVERSATION_TYPE_GROUP = "2"  # 群聊
+
+
 class NanobotDingTalkHandler(CallbackHandler):
     """
     Standard DingTalk Stream SDK Callback Handler.
@@ -65,13 +70,42 @@ class NanobotDingTalkHandler(CallbackHandler):
 
             sender_id = chatbot_msg.sender_staff_id or chatbot_msg.sender_id
             sender_name = chatbot_msg.sender_nick or "Unknown"
+            
+            # Get conversation type to distinguish group vs private chat
+            conversation_type = chatbot_msg.conversation_type or CONVERSATION_TYPE_PRIVATE
+            conversation_id = chatbot_msg.conversation_id or ""
+            conversation_title = chatbot_msg.conversation_title or ""
+            
+            # Check if bot is mentioned (for group chats)
+            is_in_at_list = chatbot_msg.is_in_at_list or False
+            at_users = chatbot_msg.at_users or []
 
-            logger.info("Received DingTalk message from {} ({}): {}", sender_name, sender_id, content)
+            is_group = conversation_type == CONVERSATION_TYPE_GROUP
+            
+            if is_group:
+                logger.info(
+                    "Received DingTalk group message from {} ({}) in group '{}': {}",
+                    sender_name, sender_id, conversation_title, content
+                )
+            else:
+                logger.info(
+                    "Received DingTalk private message from {} ({}): {}",
+                    sender_name, sender_id, content
+                )
 
             # Forward to Nanobot via _on_message (non-blocking).
             # Store reference to prevent GC before task completes.
             task = asyncio.create_task(
-                self.channel._on_message(content, sender_id, sender_name)
+                self.channel._on_message(
+                    content=content,
+                    sender_id=sender_id,
+                    sender_name=sender_name,
+                    is_group=is_group,
+                    conversation_id=conversation_id,
+                    conversation_title=conversation_title,
+                    is_in_at_list=is_in_at_list,
+                    at_users=at_users,
+                )
             )
             self.channel._background_tasks.add(task)
             task.add_done_callback(self.channel._background_tasks.discard)
@@ -91,8 +125,9 @@ class DingTalkChannel(BaseChannel):
     Uses WebSocket to receive events via `dingtalk-stream` SDK.
     Uses direct HTTP API to send messages (SDK is mainly for receiving).
 
-    Note: Currently only supports private (1:1) chat. Group messages are
-    received but replies are sent back as private messages to the sender.
+    Supports both private (1:1) chat and group chat:
+    - Private chat: Uses oToMessages/batchSend API with userId
+    - Group chat: Uses robot/groupMessages/send API with openConversationId
     """
 
     name = "dingtalk"
@@ -191,17 +226,52 @@ class DingTalkChannel(BaseChannel):
             logger.error("Failed to get DingTalk access token: {}", e)
             return None
 
+    def _is_group_chat_id(self, chat_id: str) -> bool:
+        """
+        Check if the chat_id is a group conversation ID.
+        
+        Group conversation IDs (openConversationId) typically start with 'cid'
+        and contain multiple participants. Private chat uses userId (staffId).
+        
+        We use a metadata flag to track this, or fall back to heuristics:
+        - Group IDs often contain 'cid' prefix or are longer hashes
+        - User IDs (staffId) are typically shorter alphanumeric strings
+        """
+        # Check metadata flag if available (set during message processing)
+        # Group openConversationId format: "cidXXXXXXXXXXXX"
+        return chat_id.startswith("cid")
+
     async def send(self, msg: OutboundMessage) -> None:
-        """Send a message through DingTalk."""
+        """Send a message through DingTalk.
+        
+        Routes to appropriate API based on chat type:
+        - Private chat: oToMessages/batchSend
+        - Group chat: robot/groupMessages/send
+        """
         token = await self._get_access_token()
         if not token:
             return
 
-        # oToMessages/batchSend: sends to individual users (private chat)
-        # https://open.dingtalk.com/document/orgapp/robot-batch-send-messages
-        url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
+        if not self._http:
+            logger.warning("DingTalk HTTP client not initialized, cannot send")
+            return
 
         headers = {"x-acs-dingtalk-access-token": token}
+
+        # Check metadata to determine if this is a group chat
+        is_group = msg.metadata.get("is_group", False) or self._is_group_chat_id(msg.chat_id)
+
+        if is_group:
+            await self._send_group_message(msg, headers)
+        else:
+            await self._send_private_message(msg, headers)
+
+    async def _send_private_message(self, msg: OutboundMessage, headers: dict) -> None:
+        """Send a private (1:1) message using oToMessages/batchSend API.
+        
+        https://open.dingtalk.com/document/orgapp/robot-batch-send-messages
+        """
+        url = "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend"
 
         data = {
             "robotCode": self.config.client_id,
@@ -213,34 +283,93 @@ class DingTalkChannel(BaseChannel):
             }, ensure_ascii=False),
         }
 
-        if not self._http:
-            logger.warning("DingTalk HTTP client not initialized, cannot send")
-            return
+        try:
+            resp = await self._http.post(url, json=data, headers=headers)
+            if resp.status_code != 200:
+                logger.error("DingTalk private send failed: {}", resp.text)
+            else:
+                logger.debug("DingTalk private message sent to {}", msg.chat_id)
+        except Exception as e:
+            logger.error("Error sending DingTalk private message: {}", e)
+
+    async def _send_group_message(self, msg: OutboundMessage, headers: dict) -> None:
+        """Send a group message using robot/groupMessages/send API.
+        
+        https://open.dingtalk.com/document/orgapp/the-robot-sends-a-group-message
+        """
+        url = "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+
+        # Build message data for group chat
+        data = {
+            "robotCode": self.config.client_id,
+            "openConversationId": msg.chat_id,  # Group conversation ID
+            "msgKey": "sampleMarkdown",
+            "msgParam": json.dumps({
+                "text": msg.content,
+                "title": "Nanobot Reply",
+            }, ensure_ascii=False),
+        }
 
         try:
             resp = await self._http.post(url, json=data, headers=headers)
             if resp.status_code != 200:
-                logger.error("DingTalk send failed: {}", resp.text)
+                logger.error("DingTalk group send failed: {}", resp.text)
             else:
-                logger.debug("DingTalk message sent to {}", msg.chat_id)
+                logger.debug("DingTalk group message sent to {}", msg.chat_id)
         except Exception as e:
-            logger.error("Error sending DingTalk message: {}", e)
+            logger.error("Error sending DingTalk group message: {}", e)
 
-    async def _on_message(self, content: str, sender_id: str, sender_name: str) -> None:
+    async def _on_message(
+        self,
+        content: str,
+        sender_id: str,
+        sender_name: str,
+        is_group: bool = False,
+        conversation_id: str = "",
+        conversation_title: str = "",
+        is_in_at_list: bool = False,
+        at_users: list | None = None,
+    ) -> None:
         """Handle incoming message (called by NanobotDingTalkHandler).
 
         Delegates to BaseChannel._handle_message() which enforces allow_from
         permission checks before publishing to the bus.
+        
+        Args:
+            content: Message text content
+            sender_id: Sender's staff ID
+            sender_name: Sender's display name
+            is_group: Whether this is a group chat
+            conversation_id: Conversation ID (group ID for group chats)
+            conversation_title: Group name (for group chats)
+            is_in_at_list: Whether the bot was @mentioned
+            at_users: List of users mentioned in the message
         """
         try:
-            logger.info("DingTalk inbound: {} from {}", content, sender_name)
+            # For group chats, use conversation_id as chat_id for replies
+            # For private chats, use sender_id
+            if is_group:
+                chat_id = conversation_id
+                logger.info(
+                    "DingTalk inbound group: {} from {} in '{}'",
+                    content, sender_name, conversation_title
+                )
+            else:
+                chat_id = sender_id
+                logger.info("DingTalk inbound private: {} from {}", content, sender_name)
+
             await self._handle_message(
                 sender_id=sender_id,
-                chat_id=sender_id,  # For private chat, chat_id == sender_id
+                chat_id=chat_id,
                 content=str(content),
                 metadata={
                     "sender_name": sender_name,
                     "platform": "dingtalk",
+                    "is_group": is_group,
+                    "conversation_id": conversation_id,
+                    "conversation_title": conversation_title,
+                    "is_in_at_list": is_in_at_list,
+                    "at_users": at_users or [],
                 },
             )
         except Exception as e:
